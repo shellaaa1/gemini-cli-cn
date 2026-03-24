@@ -1,0 +1,82 @@
+/**
+ * @license
+ * Copyright 2025 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import {
+  uiTelemetryService,
+  SessionEndReason,
+  SessionStartSource,
+  flushTelemetry,
+} from '@google/gemini-cli-core';
+import { CommandKind, type SlashCommand } from './types.js';
+import { MessageType } from '../types.js';
+import { randomUUID } from 'node:crypto';
+
+export const clearCommand: SlashCommand = {
+  name: 'clear',
+  description: 'Clear the screen and conversation history',
+  kind: CommandKind.BUILT_IN,
+  autoExecute: true,
+  action: async (context, _args) => {
+    const geminiClient = context.services.agentContext?.geminiClient;
+    const config = context.services.agentContext?.config;
+
+    // Fire SessionEnd 钩子 before clearing
+    const hookSystem = config?.getHookSystem();
+    if (hookSystem) {
+      await hookSystem.fireSessionEndEvent(SessionEndReason.Clear);
+    }
+
+    // 重置 user steering hints
+    config?.injectionService.clear();
+
+    // 启动 a 新 conversation recording with a 新 session ID
+    // We MUST do this before calling resetChat() so the 新 ChatRecordingService
+    // initialized by GeminiChat picks up the 新 session ID.
+    let newSessionId: string | undefined;
+    if (config) {
+      newSessionId = randomUUID();
+      config.setSessionId(newSessionId);
+    }
+
+    if (geminiClient) {
+      context.ui.setDebugMessage('Clearing terminal and resetting chat.');
+      // If resetChat fails, the 异常 will propagate and halt the 命令,
+      // which is the 正确 行为 to 信号 a 失败 to the user.
+      await geminiClient.resetChat();
+    } else {
+      context.ui.setDebugMessage('Clearing terminal.');
+    }
+
+    // Fire SessionStart 钩子 after clearing
+    let result;
+    if (hookSystem) {
+      result = await hookSystem.fireSessionStartEvent(SessionStartSource.Clear);
+    }
+
+    // Give the 事件 loop a chance to 进程 任何 待处理 telemetry operations
+    // This ensures logger.emit() calls have fully propagated to the BatchLogRecordProcessor
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // Flush telemetry to ensure 钩子 are written to disk immediately
+    // 这是 关键 for 测试 and environments with I/O latency
+    if (config) {
+      await flushTelemetry(config);
+    }
+
+    uiTelemetryService.clear(newSessionId);
+    context.ui.clear();
+
+    if (result?.systemMessage) {
+      context.ui.addItem(
+        {
+          type: MessageType.INFO,
+          text: result.systemMessage,
+        },
+        Date.now(),
+      );
+    }
+  },
+};
